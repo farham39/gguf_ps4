@@ -25,6 +25,9 @@ struct http_req {
     int      responded;
     int      streaming;
     char     client[64];
+    /* per-request header lookup buffer (was __thread; TLS is broken on the
+       OpenOrbis PIE toolchain, so keep it per-connection instead) */
+    char     header_value[512];
 };
 
 static int             g_listen_fd = -1;
@@ -126,8 +129,13 @@ static void parse_request(http_req *r, const char *head, size_t len)
 
 const char *http_header(const http_req *r, const char *name)
 {
-    static __thread char value[512];
+    /* No __thread / thread_local here: the OpenOrbis -pie runtime does not
+       initialise TLS for eboots, so any TLS access can crash the console.
+       Each connection owns its own http_req, so this buffer is already
+       thread-safe without TLS. */
+    http_req *rr = (http_req *)r;
     if (!r || !r->raw_hdrs || !name) return NULL;
+    char *value = rr->header_value;
 
     size_t nlen = strlen(name);
     const char *p = r->raw_hdrs;
@@ -156,7 +164,7 @@ const char *http_header(const http_req *r, const char *name)
                     const char *ve = eol;
                     while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
                     size_t vlen = (size_t)(ve - v);
-                    if (vlen >= sizeof(value)) vlen = sizeof(value) - 1;
+                    if (vlen >= sizeof(rr->header_value)) vlen = sizeof(rr->header_value) - 1;
                     memcpy(value, v, vlen);
                     value[vlen] = '\0';
                     return value;
@@ -302,13 +310,15 @@ void http_stream_end(http_req *r)
 
 static void handle_conn(http_req *r)
 {
-    char head[HDR_BUF_SIZE];
+    /* Heap (not stack): PS4 connection threads should not need a big stack. */
+    char *head = (char *)malloc(HDR_BUF_SIZE);
+    if (!head) return;
     int used = 0;
 
     for (;;) {
-        if (used >= (int)sizeof(head) - 1) return;              /* header too large */
-        int n = recv_some(r->fd, head + used, (int)sizeof(head) - 1 - used);
-        if (n <= 0) return;
+        if (used >= HDR_BUF_SIZE - 1) { free(head); return; }    /* header too large */
+        int n = recv_some(r->fd, head + used, HDR_BUF_SIZE - 1 - used);
+        if (n <= 0) { free(head); return; }
         used += n;
         head[used] = '\0';
         if (strstr(head, "\r\n\r\n")) break;
@@ -319,7 +329,7 @@ static void handle_conn(http_req *r)
     size_t head_len = (size_t)(sep - head) + 4;
 
     r->raw_hdrs = (char *)malloc(head_len + 1);
-    if (!r->raw_hdrs) return;
+    if (!r->raw_hdrs) { free(head); return; }
     memcpy(r->raw_hdrs, head, head_len);
     r->raw_hdrs[head_len] = '\0';
     r->raw_hdrs_len = head_len;
@@ -330,6 +340,7 @@ static void handle_conn(http_req *r)
         http_reply(r, 204, NULL, NULL, 0);
         free(r->raw_hdrs);
         r->raw_hdrs = NULL;
+        free(head);
         return;
     }
 
@@ -343,6 +354,7 @@ static void handle_conn(http_req *r)
             r->prebody_pos = 0;
         }
     }
+    free(head);
 
     g_handler(r);
 
