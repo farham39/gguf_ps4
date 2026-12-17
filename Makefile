@@ -43,7 +43,7 @@ ifeq ($(USE_LLAMA),1)
   LDLIBS   := -L$(LLAMA_BUILD)/lib -lllama -lggml -lggml-base -lggml-cpu $(LDLIBS)
 endif
 
-SRC_C   := util json gguf httpd api main web_assets
+SRC_C   := util json gguf httpd api main web_assets backend gpu_engine gpu_plan gpu_runtime
 OBJS    := $(addprefix $(BUILD)/obj/,$(addsuffix .o,$(SRC_C))) $(BUILD)/obj/engine.o
 TARGET  := $(BUILD)/ps4llm$(EXE)
 
