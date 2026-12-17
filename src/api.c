@@ -397,17 +397,26 @@ static void handle_upload(http_req *r)
     FILE *f = fopen(path, "wb");
     if (!f) { http_reply_error(r, 500, "cannot create file on the console"); return; }
 
-    char buf[65536];
+    const size_t buf_size = 65536;
+    char *buf = (char *)malloc(buf_size);
+    if (!buf) {
+        fclose(f);
+        remove(path);
+        http_reply_error(r, 500, "out of memory");
+        return;
+    }
     long remaining = total;
     while (remaining > 0) {
-        size_t want = (size_t)remaining < sizeof(buf) ? (size_t)remaining : sizeof(buf);
+        size_t want = (size_t)remaining < buf_size ? (size_t)remaining : buf_size;
         if (http_read_raw(r, buf, want) != 0) {
+            free(buf);
             fclose(f);
             remove(path);
             http_reply_error(r, 400, "upload interrupted");
             return;
         }
         if (fwrite(buf, 1, want, f) != want) {
+            free(buf);
             fclose(f);
             remove(path);
             http_reply_error(r, 500, "disk full?");
@@ -415,6 +424,7 @@ static void handle_upload(http_req *r)
         }
         remaining -= (long)want;
     }
+    free(buf);
     fclose(f);
 
     api_rescan();
