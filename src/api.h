@@ -3,6 +3,7 @@
 #define PS4LLM_API_H
 
 #include "httpd.h"
+#include "engine.h"
 
 typedef struct {
     const char *const *model_dirs;   /* where to look for .gguf files */
@@ -11,6 +12,7 @@ typedef struct {
     int                n_threads;
     int                n_ctx;
     const char        *default_model;
+    int                engine_mode;  /* engine_mode: auto / cpu / gpu */
 } api_config;
 
 int         api_init(const api_config *cfg);
