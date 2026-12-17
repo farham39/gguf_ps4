@@ -27,10 +27,16 @@ static pthread_mutex_t g_models_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static engine      *g_engine = NULL;
 static char         g_loaded_path[1024];
+/* Copy of the loaded model name/path for status endpoints.  Kept behind its
+   own lock so /health never blocks (or races) while a long inference holds
+   g_infer_mu. */
+static char         g_loaded_name[160];
 static pthread_mutex_t g_infer_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int          g_threads = 4;
 static int          g_ctx = 2048;
+static int          g_engine_mode = ENGINE_MODE_AUTO;
 static uint64_t     g_start_ms = 0;
 static int          g_req_counter = 0;
 static char         g_ip[64] = "127.0.0.1";
@@ -78,54 +84,99 @@ static const char *query_param(const char *query, const char *key, char *out, si
     return out;
 }
 
-static void api_rescan(void)
+/* Update the status snapshot.  Safe to call with g_infer_mu held or not. */
+static void set_loaded_info(const char *path, const char *name)
 {
-    model_entry tmp[MAX_MODELS];
-    int n = models_scan(g_scan_dirs, g_scan_ndirs, tmp, MAX_MODELS);
-    pthread_mutex_lock(&g_models_mu);
-    memcpy(g_models, tmp, sizeof(model_entry) * (size_t)n);
-    g_nmodels = n;
-    pthread_mutex_unlock(&g_models_mu);
+    pthread_mutex_lock(&g_state_mu);
+    snprintf(g_loaded_path, sizeof(g_loaded_path), "%s", path ? path : "");
+    snprintf(g_loaded_name, sizeof(g_loaded_name), "%s", name ? name : "");
+    pthread_mutex_unlock(&g_state_mu);
 }
 
-static model_entry *find_model_locked(const char *id)
+static void get_loaded_info(char *path, size_t pathsz, char *name, size_t namesz)
 {
-    static model_entry found;
+    pthread_mutex_lock(&g_state_mu);
+    if (path && pathsz) snprintf(path, pathsz, "%s", g_loaded_path);
+    if (name && namesz) snprintf(name, namesz, "%s", g_loaded_name);
+    pthread_mutex_unlock(&g_state_mu);
+}
+
+static int model_is_loaded(const char *path)
+{
+    if (!path) return 0;
+    char cur[1024];
+    get_loaded_info(cur, sizeof(cur), NULL, 0);
+    return cur[0] && strcmp(cur, path) == 0;
+}
+
+static int api_model_count(void)
+{
     pthread_mutex_lock(&g_models_mu);
-    if (g_nmodels <= 0) { pthread_mutex_unlock(&g_models_mu); return NULL; }
-    model_entry *hit = NULL;
-    if (!id || !*id) {
-        hit = &g_models[0];
-    } else {
-        for (int i = 0; i < g_nmodels && !hit; i++) {
-            char base[160];
-            util_basename(g_models[i].path, base, sizeof(base));
-            if (strcmp(g_models[i].name, id) == 0 ||
-                strcmp(base, id) == 0 ||
-                strcmp(g_models[i].path, id) == 0) {
-                hit = &g_models[i];
+    int n = g_nmodels;
+    pthread_mutex_unlock(&g_models_mu);
+    return n;
+}
+
+static void api_rescan(void)
+{
+    /* Heap, not stack: model_entry is >1.2 KB and 64 of them overflow the
+       small default stack of a PS4 connection thread when inlined. */
+    model_entry *tmp = (model_entry *)calloc(MAX_MODELS, sizeof(model_entry));
+    if (!tmp) return;
+    int n = models_scan(g_scan_dirs, g_scan_ndirs, tmp, MAX_MODELS);
+    pthread_mutex_lock(&g_models_mu);
+    if (n > 0) memcpy(g_models, tmp, sizeof(model_entry) * (size_t)n);
+    g_nmodels = n;
+    pthread_mutex_unlock(&g_models_mu);
+    free(tmp);
+}
+
+/* Copies the matching entry into *out.  Returns 1 when found, 0 otherwise. */
+static int find_model_locked(const char *id, model_entry *out)
+{
+    int found = 0;
+    pthread_mutex_lock(&g_models_mu);
+    if (g_nmodels > 0) {
+        model_entry *hit = NULL;
+        if (!id || !*id) {
+            hit = &g_models[0];
+        } else {
+            for (int i = 0; i < g_nmodels && !hit; i++) {
+                char base[160];
+                util_basename(g_models[i].path, base, sizeof(base));
+                if (strcmp(g_models[i].name, id) == 0 ||
+                    strcmp(base, id) == 0 ||
+                    strcmp(g_models[i].path, id) == 0) {
+                    hit = &g_models[i];
+                }
+            }
+            /* loose match: "qwen2.5" matches "qwen2.5-0.5b-instruct-q4_k_m.gguf" */
+            for (int i = 0; i < g_nmodels && !hit; i++) {
+                if (strstr(g_models[i].name, id) || strstr(g_models[i].path, id)) hit = &g_models[i];
             }
         }
-        /* loose match: "qwen2.5" matches "qwen2.5-0.5b-instruct-q4_k_m.gguf" */
-        for (int i = 0; i < g_nmodels && !hit; i++) {
-            if (strstr(g_models[i].name, id) || strstr(g_models[i].path, id)) hit = &g_models[i];
+        if (hit && out) {
+            *out = *hit;
+            found = 1;
         }
     }
-    if (hit) found = *hit;
     pthread_mutex_unlock(&g_models_mu);
-    return hit ? &found : NULL;
+    return found;
 }
 
 /* caller holds g_infer_mu */
 static int ensure_loaded(model_entry *m, char *err, size_t errsz)
 {
     if (!m) { snprintf(err, errsz, "no model available"); return -1; }
-    if (g_engine && strcmp(g_loaded_path, m->path) == 0) return 0;
+
+    char cur_path[1024];
+    get_loaded_info(cur_path, sizeof(cur_path), NULL, 0);
+    if (g_engine && strcmp(cur_path, m->path) == 0) return 0;
 
     if (g_engine) {
         engine_free(g_engine);
         g_engine = NULL;
-        g_loaded_path[0] = '\0';
+        set_loaded_info("", "");
     }
 
     engine_config ec;
@@ -135,13 +186,15 @@ static int ensure_loaded(model_entry *m, char *err, size_t errsz)
     ec.n_threads   = g_threads;
     ec.n_batch     = 512;
     ec.n_gpu_layers = 0;
+    ec.engine_mode = g_engine_mode;
 
     g_engine = engine_load(&ec);
     if (!g_engine) {
+        set_loaded_info("", "");
         snprintf(err, errsz, "%s", engine_last_error());
         return -1;
     }
-    snprintf(g_loaded_path, sizeof(g_loaded_path), "%s", m->path);
+    set_loaded_info(m->path, engine_model_name(g_engine));
     return 0;
 }
 
@@ -285,11 +338,14 @@ static void handle_health(http_req *r)
     sbuf sb; sb_init(&sb);
     sb_puts(&sb, "{\"status\":\"ok\",\"backend\":");
     sb_json_str(&sb, engine_backend());
+    sb_puts(&sb, ",\"engine_mode\":");
+    sb_json_str(&sb, engine_mode_name(g_engine_mode));
+    sb_printf(&sb, ",\"gpu_available\":%s,\"gpu_status\":", engine_gpu_available() ? "true" : "false");
+    sb_json_str(&sb, engine_gpu_status());
     sb_puts(&sb, ",\"model\":");
-    pthread_mutex_lock(&g_infer_mu);
-    const char *loaded = g_engine ? engine_model_name(g_engine) : "";
+    char loaded[160];
+    get_loaded_info(NULL, 0, loaded, sizeof(loaded));
     sb_json_str(&sb, loaded);
-    pthread_mutex_unlock(&g_infer_mu);
     sb_printf(&sb, ",\"uptime_s\":%llu}\n",
               (unsigned long long)((util_now_ms() - g_start_ms) / 1000));
     http_reply_json(r, 200, sb_cstr(&sb));
@@ -301,10 +357,14 @@ static void handle_info(http_req *r)
     sbuf sb; sb_init(&sb);
     sb_puts(&sb, "{\"app\":\"PS4 LLM Studio\",\"version\":\"1.0.0\",\"backend\":");
     sb_json_str(&sb, engine_backend());
+    sb_puts(&sb, ",\"engine_mode\":");
+    sb_json_str(&sb, engine_mode_name(g_engine_mode));
+    sb_printf(&sb, ",\"gpu_available\":%s,\"gpu_status\":", engine_gpu_available() ? "true" : "false");
+    sb_json_str(&sb, engine_gpu_status());
     sb_puts(&sb, ",\"ip\":");
     sb_json_str(&sb, g_ip);
     sb_printf(&sb, ",\"port\":%d,\"threads\":%d,\"ctx\":%d,\"models\":%d,\"uptime_s\":%llu,\"api\":\"/v1\"}\n",
-              httpd_port(), g_threads, g_ctx, g_nmodels,
+              httpd_port(), g_threads, g_ctx, api_model_count(),
               (unsigned long long)((util_now_ms() - g_start_ms) / 1000));
     http_reply_json(r, 200, sb_cstr(&sb));
     sb_free(&sb);
@@ -312,12 +372,13 @@ static void handle_info(http_req *r)
 
 static void handle_models_json(http_req *r)
 {
-    model_entry local[MAX_MODELS];
+    model_entry *local = (model_entry *)calloc(MAX_MODELS, sizeof(model_entry));
+    if (!local) { http_reply_error(r, 500, "out of memory"); return; }
     int n;
     api_rescan();
     pthread_mutex_lock(&g_models_mu);
     n = g_nmodels;
-    memcpy(local, g_models, sizeof(model_entry) * (size_t)n);
+    if (n > 0) memcpy(local, g_models, sizeof(model_entry) * (size_t)n);
     pthread_mutex_unlock(&g_models_mu);
 
     sbuf sb; sb_init(&sb);
@@ -339,23 +400,25 @@ static void handle_models_json(http_req *r)
         sb_puts(&sb, ",\"quant\":");
         sb_json_str(&sb, ps4llm_quant_name(local[i].file_type));
         sb_printf(&sb, ",\"size\":%ld,\"loaded\":%s}", local[i].size,
-                  strcmp(local[i].path, g_loaded_path) == 0 ? "true" : "false");
+                  model_is_loaded(local[i].path) ? "true" : "false");
     }
     sb_puts(&sb, "],\"dir\":");
     sb_json_str(&sb, g_upload_dir);
     sb_puts(&sb, "}\n");
     http_reply_json(r, 200, sb_cstr(&sb));
     sb_free(&sb);
+    free(local);
 }
 
 static void handle_v1_models(http_req *r)
 {
-    model_entry local[MAX_MODELS];
+    model_entry *local = (model_entry *)calloc(MAX_MODELS, sizeof(model_entry));
+    if (!local) { http_reply_error(r, 500, "out of memory"); return; }
     int n;
     api_rescan();
     pthread_mutex_lock(&g_models_mu);
     n = g_nmodels;
-    memcpy(local, g_models, sizeof(model_entry) * (size_t)n);
+    if (n > 0) memcpy(local, g_models, sizeof(model_entry) * (size_t)n);
     pthread_mutex_unlock(&g_models_mu);
 
     sbuf sb; sb_init(&sb);
@@ -370,6 +433,7 @@ static void handle_v1_models(http_req *r)
     sb_puts(&sb, "]}\n");
     http_reply_json(r, 200, sb_cstr(&sb));
     sb_free(&sb);
+    free(local);
 }
 
 static void handle_upload(http_req *r)
@@ -391,17 +455,21 @@ static void handle_upload(http_req *r)
         return;
     }
 
-    char path[1200];
+    char path[1400], tmp_path[1420];
     snprintf(path, sizeof(path), "%s/%s", g_upload_dir, name);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.upload.tmp", path);
 
-    FILE *f = fopen(path, "wb");
+    /* Write to a side file and only replace the real model when complete.
+       Replacing a model that is currently loaded would otherwise overwrite
+       the file llama.cpp has mmap'ed and crash on the next token. */
+    FILE *f = fopen(tmp_path, "wb");
     if (!f) { http_reply_error(r, 500, "cannot create file on the console"); return; }
 
     const size_t buf_size = 65536;
     char *buf = (char *)malloc(buf_size);
     if (!buf) {
         fclose(f);
-        remove(path);
+        remove(tmp_path);
         http_reply_error(r, 500, "out of memory");
         return;
     }
@@ -411,14 +479,14 @@ static void handle_upload(http_req *r)
         if (http_read_raw(r, buf, want) != 0) {
             free(buf);
             fclose(f);
-            remove(path);
+            remove(tmp_path);
             http_reply_error(r, 400, "upload interrupted");
             return;
         }
         if (fwrite(buf, 1, want, f) != want) {
             free(buf);
             fclose(f);
-            remove(path);
+            remove(tmp_path);
             http_reply_error(r, 500, "disk full?");
             return;
         }
@@ -426,6 +494,26 @@ static void handle_upload(http_req *r)
     }
     free(buf);
     fclose(f);
+
+    /* Serialise with inference: wait for any running chat, then unload the
+       old model if this upload replaces it, and swap the file in. */
+    pthread_mutex_lock(&g_infer_mu);
+    if (g_engine && model_is_loaded(path)) {
+        engine_free(g_engine);
+        g_engine = NULL;
+        set_loaded_info("", "");
+    }
+    int rr = rename(tmp_path, path);
+    if (rr != 0) {
+        remove(path);
+        rr = rename(tmp_path, path);
+    }
+    pthread_mutex_unlock(&g_infer_mu);
+    if (rr != 0) {
+        remove(tmp_path);
+        http_reply_error(r, 500, "cannot save uploaded model");
+        return;
+    }
 
     api_rescan();
 
@@ -451,13 +539,13 @@ static void handle_load(http_req *r)
     api_rescan();
 
     pthread_mutex_lock(&g_infer_mu);
-    model_entry *m = find_model_locked(idcopy);
-    if (!m) {
+    model_entry m;
+    if (!find_model_locked(idcopy, &m)) {
         pthread_mutex_unlock(&g_infer_mu);
         http_reply_error(r, 404, "model not found");
         return;
     }
-    int rc = ensure_loaded(m, err, sizeof(err));
+    int rc = ensure_loaded(&m, err, sizeof(err));
     const char *nm = rc == 0 ? engine_model_name(g_engine) : "";
     char nmcopy[160];
     snprintf(nmcopy, sizeof(nmcopy), "%s", nm);
@@ -476,7 +564,8 @@ static void handle_load(http_req *r)
 static void handle_unload(http_req *r)
 {
     pthread_mutex_lock(&g_infer_mu);
-    if (g_engine) { engine_free(g_engine); g_engine = NULL; g_loaded_path[0] = '\0'; }
+    if (g_engine) { engine_free(g_engine); g_engine = NULL; }
+    set_loaded_info("", "");
     pthread_mutex_unlock(&g_infer_mu);
     http_reply_json(r, 200, "{\"ok\":true}\n");
 }
@@ -551,16 +640,16 @@ static void handle_generate(http_req *r, int legacy, int ollama)
 
     pthread_mutex_lock(&g_infer_mu);
 
-    model_entry *m = find_model_locked(model_copy);
-    if (!m) {
-        if (g_nmodels) snprintf(fail_msg, sizeof(fail_msg), "model '%s' not found", model_copy);
+    model_entry m;
+    if (!find_model_locked(model_copy, &m)) {
+        if (api_model_count()) snprintf(fail_msg, sizeof(fail_msg), "model '%s' not found", model_copy);
         else snprintf(fail_msg, sizeof(fail_msg), "no .gguf model found on the console");
         http_status = 404;
-    } else if (ensure_loaded(m, err, sizeof(err)) != 0) {
+    } else if (ensure_loaded(&m, err, sizeof(err)) != 0) {
         snprintf(fail_msg, sizeof(fail_msg), "%s", err);
         http_status = 500;
     } else {
-        snprintf(model_name, sizeof(model_name), "%s", m->name);
+        snprintf(model_name, sizeof(model_name), "%s", m.name);
     }
 
     if (http_status) {
@@ -709,7 +798,9 @@ void api_handle(http_req *r)
 
 const char *api_loaded_model(void)
 {
-    return g_engine ? engine_model_name(g_engine) : "";
+    static char tmp[160];
+    get_loaded_info(NULL, 0, tmp, sizeof(tmp));
+    return tmp;
 }
 
 int api_init(const api_config *cfg)
@@ -723,6 +814,8 @@ int api_init(const api_config *cfg)
              cfg->default_model ? cfg->default_model : "");
     g_threads = cfg->n_threads > 0 ? cfg->n_threads : 4;
     g_ctx = cfg->n_ctx > 0 ? cfg->n_ctx : 2048;
+    g_engine_mode = (cfg->engine_mode == ENGINE_MODE_CPU || cfg->engine_mode == ENGINE_MODE_GPU)
+                    ? cfg->engine_mode : ENGINE_MODE_AUTO;
     g_start_ms = util_now_ms();
     util_local_ip(g_ip, sizeof(g_ip));
 
@@ -730,10 +823,10 @@ int api_init(const api_config *cfg)
 
     if (g_default_model[0]) {
         pthread_mutex_lock(&g_infer_mu);
-        model_entry *m = find_model_locked(g_default_model);
-        if (m) {
+        model_entry m;
+        if (find_model_locked(g_default_model, &m)) {
             char err[256];
-            if (ensure_loaded(m, err, sizeof(err)) != 0) {
+            if (ensure_loaded(&m, err, sizeof(err)) != 0) {
                 fprintf(stderr, "[api] could not preload model: %s\n", err);
             }
         }
@@ -746,5 +839,6 @@ void api_shutdown(void)
 {
     pthread_mutex_lock(&g_infer_mu);
     if (g_engine) { engine_free(g_engine); g_engine = NULL; }
+    set_loaded_info("", "");
     pthread_mutex_unlock(&g_infer_mu);
 }
