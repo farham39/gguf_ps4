@@ -10,8 +10,11 @@
 
 TITLE       := PS4 LLM Studio
 VERSION     := 1.00
-TITLE_ID = BREW74201
-CONTENT_ID = IV0000-BREW74201_00-PS4LLMSTUDIO0000
+# PS4 validates TITLE_ID as 4 uppercase letters + 5 digits (e.g. CUSA12345,
+# BREW00083). Do NOT put digits in the 4-letter prefix: PS4 rejects the PKG
+# with error 0x80990055 (SCE_BGFT_ERROR_INVALID_CONTENTID) at install time.
+TITLE_ID    := BREW74201
+CONTENT_ID  := IV0000-BREW74201_00-PS4LLMSTUDIO0000
 
 TOOLCHAIN   := $(OO_PS4_TOOLCHAIN)
 ifeq ($(strip $(TOOLCHAIN)),)
@@ -70,9 +73,9 @@ COMMON_FLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c $(PS4_
 # libc++ must be searched before the raw C headers so <cmath>/<cstdlib>
 # get the C++ overloads (float/double abs, fabs, ...).
 CFLAGS   := $(COMMON_FLAGS) -isystem $(TOOLCHAIN)/include \
-            -isystem $(CURDIR)/cmake/compat -Isrc
+            -isystem "$(CURDIR)/cmake/compat" -Isrc
 CXXFLAGS := $(COMMON_FLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 \
-            -isystem $(TOOLCHAIN)/include -isystem $(CURDIR)/cmake/compat \
+            -isystem $(TOOLCHAIN)/include -isystem "$(CURDIR)/cmake/compat" \
             -Isrc -std=c++17
 
 # Which KV-cache reset API does this llama.cpp have?
@@ -152,7 +155,7 @@ $(DIST)/eboot.bin: $(OBJS) | $(DIST)/sce_sys
 		--eboot "eboot.bin" --paid 0x3800000000000011
 
 # param.sfo
-$(DIST)/sce_sys/param.sfo: | $(DIST)/sce_sys
+$(DIST)/sce_sys/param.sfo: Makefile.ps4 | $(DIST)/sce_sys
 	cd $(DIST) && $(PKGTOOL) sfo_new sce_sys/param.sfo
 	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo APP_TYPE     --type Integer --maxsize 4   --value 1
 	cd $(DIST) && $(PKGTOOL) sfo_setentry sce_sys/param.sfo APP_VER      --type Utf8    --maxsize 8   --value '$(VERSION)'
