@@ -380,13 +380,62 @@ static void drain_body(http_req *r)
 {
     long rem = unread_body(r);
     if (rem <= 0 || rem > 16L * 1024 * 1024) return;
-    char buf[16384];
+    const size_t cap = 8192;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return;
     while (rem > 0) {
-        int want = rem > (long)sizeof(buf) ? (int)sizeof(buf) : (int)rem;
+        int want = rem > (long)cap ? (int)cap : (int)rem;
         int n = recv_some(r->fd, buf, want);
         if (n <= 0) break;
         rem -= n;
     }
+    free(buf);
+}
+
+/* OpenOrbis gives new threads a very small default stack.  Request handlers
+   run llama.cpp (model loading + inference) on these threads, so give them
+   explicit room instead of relying on the tiny default. */
+#define CONN_THREAD_STACK   (4u * 1024u * 1024u)
+#define LISTEN_THREAD_STACK (256u * 1024u)
+
+#ifndef _WIN32
+static int spawn_thread_with_attr(pthread_t *th, void *(*fn)(void *), void *arg,
+                                  size_t stack_size, int detached)
+{
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return -1;
+    int got_detached = 0;
+    if (stack_size > 0) pthread_attr_setstacksize(&attr, stack_size);
+    if (detached &&
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0) {
+        got_detached = 1;
+    }
+    int rc = pthread_create(th, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    if (rc == 0 && detached && !got_detached) pthread_detach(*th);
+    return rc;
+}
+#endif
+
+static int spawn_thread(pthread_t *th, void *(*fn)(void *), void *arg,
+                        size_t stack_size, int detached)
+{
+#ifdef _WIN32
+    (void)stack_size;
+    int rc = pthread_create(th, NULL, fn, arg);
+    if (rc == 0 && detached) pthread_detach(*th);
+    return rc;
+#else
+    int rc = spawn_thread_with_attr(th, fn, arg, stack_size, detached);
+    if (rc != 0 && stack_size > 1024u * 1024u) {
+        rc = spawn_thread_with_attr(th, fn, arg, 1024u * 1024u, detached);
+    }
+    if (rc != 0) {
+        rc = pthread_create(th, NULL, fn, arg);
+        if (rc == 0 && detached) pthread_detach(*th);
+    }
+    return rc;
+#endif
 }
 
 static void *conn_thread(void *arg)
@@ -418,8 +467,8 @@ static void *listen_thread(void *arg)
         snprintf(r->client, sizeof(r->client), "%s", inet_ntoa(cli.sin_addr));
 
         pthread_t th;
-        if (pthread_create(&th, NULL, conn_thread, r) == 0) {
-            pthread_detach(th);
+        if (spawn_thread(&th, conn_thread, r, CONN_THREAD_STACK, 1) == 0) {
+            /* spawned (usually detached via attr) */
         } else {
             conn_thread(r);
         }
@@ -449,7 +498,7 @@ int httpd_start(int port, http_handler handler)
 
     g_listen_fd = fd;
     g_running = 1;
-    if (pthread_create(&g_thread, NULL, listen_thread, NULL) != 0) {
+    if (spawn_thread(&g_thread, listen_thread, NULL, LISTEN_THREAD_STACK, 0) != 0) {
         g_running = 0;
         SOCK_CLOSE(fd);
         return -4;
