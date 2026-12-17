@@ -12,17 +12,18 @@
         گوشی / لپ‌تاپ (همان Wi‑Fi)
                  │  http://192.168.x.x:1234
                  ▼
-   ┌──────────────────────────────┐
-   │   PS4  ──  PS4LLM.pkg        │
-   │  ┌────────────────────────┐  │
-   │  │ httpd.c  (پورت 1234)   │  │
-   │  │  ├─ web UI (داخل باینری)│  │
-   │  │  └─ /v1/*  OpenAI API  │  │
-   │  ├────────────────────────┤  │
-   │  │ api.c → engine.cpp     │  │
-   │  │  llama.cpp + GGUF      │  │
-   │  └────────────────────────┘  │
-   └──────────────────────────────┘
+   ┌──────────────────────────────────────┐
+   │   PS4  ──  PS4LLM.pkg                │
+   │  ┌────────────────────────────────┐  │
+   │  │ httpd.c  (پورت 1234)           │  │
+   │  │  ├─ web UI (داخل باینری)        │  │
+   │  │  └─ /v1/*  OpenAI API          │  │
+   │  ├────────────────────────────────┤  │
+   │  │ api.c → backend.c (روتر موتور) │  │
+   │  │  ├─ engine.cpp: llama.cpp CPU  │  │
+   │  │  └─ gpu_engine.c: GCN (فاز ۱)  │  │
+   │  └────────────────────────────────┘  │
+   └──────────────────────────────────────┘
 ```
 
 ---
@@ -185,11 +186,22 @@ curl -X POST --data-binary @my-model.gguf \
 port=1234
 threads=6
 ctx=2048
+engine=auto
 # model=qwen2.5-0.5b-instruct-q4_k_m.gguf
 # models_dir=/data/models
 ```
 
-روی کامپیوتر همین متغیرها با محیط هم کار می‌کنند: `PS4LLM_PORT`، `PS4LLM_THREADS`، `PS4LLM_CTX`، `PS4LLM_MODEL`، `PS4LLM_MODELS`. در بیلد دسکتاپ فایل `ps4llm.conf` کنار برنامه خوانده می‌شود و مدل‌ها از پوشه‌ی `models/` کنار برنامه.
+معنی `engine`:
+
+| مقدار | رفتار |
+|---|---|
+| `auto` (پیش‌فرض) | اگر موتور GPU در دسترس باشد و مدل پشتیبانی شود روی GPU، وگرنه روی CPU با llama.cpp |
+| `cpu` | همیشه llama.cpp روی CPU (رفتار فعلی؛ هر GGUF دلخواه) |
+| `gpu` | فقط GPU؛ اگر GPU در دسترس نباشد یا مدل پشتیبانی نشود، خطای واضح می‌دهد (بدون fallback پنهانی) |
+
+روی کامپیوتر همین متغیرها با محیط هم کار می‌کنند: `PS4LLM_PORT`، `PS4LLM_THREADS`، `PS4LLM_CTX`، `PS4LLM_ENGINE`، `PS4LLM_MODEL`، `PS4LLM_MODELS`. در بیلد دسکتاپ فایل `ps4llm.conf` کنار برنامه خوانده می‌شود و مدل‌ها از پوشه‌ی `models/` کنار برنامه.
+
+> **وضعیت فاز ۱ (اسکلت دو موتوره):** زیرساخت انتخاب موتور آماده است؛ `backend.c` بین موتور CPU (`engine.cpp` با llama.cpp) و موتور GPU (`gpu_engine.c`) تصمیم می‌گیرد. در این فاز `gpu_engine.c` فقط استاب/اسکلت است و هیچ کد GPU یا `libSceGnmDriver` را لینک نمی‌کند، بنابراین `auto` و `cpu` دقیقاً مثل قبل همه‌ی GGUFها را روی CPU اجرا می‌کنند. فیلدهای `engine_mode`، `gpu_available` و `gpu_status` در `/health` و `/api/info` وضعیت را نشان می‌دهند. فازهای بعدی runtime GCN/GnmDriver، کرنل‌ها و تبدیل GGUF به چیدمان GPU را داخل همین `gpu_engine.c` اضافه می‌کنند.
 
 ---
 
@@ -215,7 +227,10 @@ src/
   main.c          نقطه ورود: کانفیگ، انتخاب پوشه مدل، شروع سرور، چاپ آدرس
   httpd.c/.h      وب‌سرور کوچک HTTP/1.1 (هر اتصال یک ترد، استریم SSE)
   api.c/.h        مسیرها: /v1/* ، /api/* ، سرو کردن صفحه وب، آپلود GGUF
-  engine.cpp/.h   موتور استنتاج: llama.cpp (یا استاب دمو بدون llama.cpp)
+  engine.h        API عمومی موتور استنتاج (engine_load/chat/free و وضعیت GPU)
+  backend.c       روتر موتور: انتخاب خودکار CPU/GPU بر اساس engine_mode
+  engine.cpp      موتور CPU: llama.cpp (یا استاب دمو بدون llama.cpp)
+  gpu_engine.c/.h موتور GPU: اسکلت فاز ۱ برای GCN/GnmDriver (فعلاً غیرفعال)
   gguf.c/.h       خواندن هدر GGUF (نام/معماری/کوانت) + اسکن پوشه مدل‌ها
   json.c/.h       پارسر JSON بدون وابستگی
   util.c/.h       بافر رشته، فایل، IP محلی، ابزار شبکه
@@ -249,13 +264,16 @@ Makefile.ps4      بیلد PS4 و ساخت pkg (OpenOrbis)
 | پورت اشغال است | در `ps4llm.conf` مقدار `port` را عوض کنید |
 | در بیلد لینوکس: `Couldn't find a valid ICU package` یا `libssl.so.1.1: cannot open shared object file` | مربوط به `PkgTool.Core` است، نه کامپایلر. کتابخانه‌های `libssl1.1` و `libicu66` (از مخزن Ubuntu 20.04) را اکسترکت کنید و `LD_LIBRARY_PATH` را به پوشه‌ی `usr/lib/x86_64-linux-gnu` آن‌ها بدهید؛ ورک‌فلو همین کار را خودکار انجام می‌دهد |
 | در بیلد: `no member named 'use_mmap'` یا `duplicate symbol: ggml_type_name` | نسخه‌ی llama.cpp با کد هماهنگ نبوده؛ کش قدیمی llama.cpp را پاک کنید (یا `LLAMA_COMMIT` را عوض نکنید) و دوباره بیلد بگیرید |
+| با `engine=gpu` خطای «GPU backend is not available» می‌گیرم | در فاز ۱ موتور GPU فقط اسکلت است و هنوز فعال نشده؛ `engine=auto` یا `engine=cpu` بگذارید تا llama.cpp روی CPU اجرا شود |
 | روی PS4 هنگام نصب: `unable to install package (-2137456555)` (کد `0x80990055` = `SCE_BGFT_ERROR_INVALID_CONTENTID`) | `TITLE_ID`/`CONTENT_ID` در `Makefile.ps4` فرمت معتبر PS4 را ندارد. `TITLE_ID` باید دقیقاً ۴ حرف بزرگ + ۵ رقم باشد (مثل `BREW74201`) و `CONTENT_ID` به شکل `IV0000-<TITLE_ID>_00-<۱۶ کاراکتر A-Z/0-9>` باشد؛ رقم در بخش حرفی (مثل `PS4L00001`) باعث رد شدن پکیج می‌شود |
 
 ---
 
 ## محدودیت‌ها (صادقانه)
 
-- این پروژه برای **اجرای GGUF روی CPU PS4** است؛ GPU PS4 و شتاب‌دهنده‌ای استفاده نمی‌شود.
+- در نسخه‌ی فعلی (فاز ۱) استنتاج روی **CPU PS4** با llama.cpp انجام می‌شود؛ اسکلت موتور GPU آماده است ولی کرنل‌ها و runtime آن در فازهای بعدی اضافه می‌شوند.
+- GGUF دلخواه همیشه از مسیر CPU (llama.cpp) کار می‌کند؛ موتور GPU در آینده فقط زیرمجموعه‌ای از مدل‌ها/معماری‌ها را روی GPU اجرا خواهد کرد و بقیه به CPU برمی‌گردند.
+- کدهایی که در فازهای بعد از پروژه‌ی Garlic LLM (GPLv3) وارد شوند، پروژه را ملزم به رعایت GPLv3 می‌کنند.
 - ساخت PKG فقط با تولچین OpenOrbis ممکن است (سونی SDK لازم نیست).
 - بیلد کامل llama.cpp برای PS4 سنگین است و در GitHub Actions رایگان ممکن است نیاز به کش/زمان بیشتری داشته باشد.
 - خودتون باید حق قانونی استفاده از هر مدل GGUF را رعایت کنید.
