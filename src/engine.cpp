@@ -7,6 +7,7 @@
  * any machine without a model.
  */
 #include "engine.h"
+#include "engine_cpu.h"
 #include "util.h"
 
 #include <stdio.h>
@@ -34,11 +35,12 @@
 #define PS4LLM_KV_CLEAR(e) llama_kv_cache_clear((e)->ctx)
 #endif
 
-struct engine {
+struct cpu_engine {
     struct llama_model   *model;
     struct llama_context *ctx;
     const struct llama_vocab *vocab;
     int   n_ctx;
+    int   n_batch;
     char  name[160];
 };
 
@@ -54,7 +56,7 @@ static void quiet_log(enum ggml_log_level level, const char *text, void *ud)
     if (level >= GGML_LOG_LEVEL_ERROR && text) fputs(text, stderr);
 }
 
-engine *engine_load(const engine_config *cfg)
+cpu_engine *cpu_engine_load(const engine_config *cfg)
 {
     if (!cfg || !cfg->model_path) { set_err("no model path"); return NULL; }
 
@@ -87,18 +89,19 @@ engine *engine_load(const engine_config *cfg)
         return NULL;
     }
 
-    engine *e = (engine *)calloc(1, sizeof(engine));
+    cpu_engine *e = (cpu_engine *)calloc(1, sizeof(cpu_engine));
     if (!e) { llama_free(ctx); llama_model_free(model); set_err("out of memory"); return NULL; }
     e->model = model;
     e->ctx   = ctx;
     e->vocab = llama_model_get_vocab(model);
     e->n_ctx = (int)llama_n_ctx(ctx);
+    e->n_batch = (int)llama_n_batch(ctx);
     util_basename(cfg->model_path, e->name, sizeof(e->name));
     g_err[0] = '\0';
     return e;
 }
 
-void engine_free(engine *e)
+void cpu_engine_free(cpu_engine *e)
 {
     if (!e) return;
     if (e->ctx)   llama_free(e->ctx);
@@ -106,11 +109,11 @@ void engine_free(engine *e)
     free(e);
 }
 
-const char *engine_backend(void) { return "llama.cpp"; }
-const char *engine_model_name(const engine *e) { return e ? e->name : ""; }
-const char *engine_last_error(void) { return g_err[0] ? g_err : "unknown error"; }
+const char *cpu_engine_backend(void) { return "llama.cpp"; }
+const char *cpu_engine_model_name(const cpu_engine *e) { return e ? e->name : ""; }
+const char *cpu_engine_last_error(void) { return g_err[0] ? g_err : "unknown error"; }
 
-int engine_chat(engine *e, const chat_msg *msgs, int n_msgs,
+int cpu_engine_chat(cpu_engine *e, const chat_msg *msgs, int n_msgs,
                 const engine_params *p, engine_token_cb cb, void *ud,
                 int *out_prompt_tokens, int *out_completion_tokens)
 {
@@ -200,7 +203,18 @@ int engine_chat(engine *e, const chat_msg *msgs, int n_msgs,
     /* ---- 3. reset KV cache, feed the prompt ---- */
     PS4LLM_KV_CLEAR(e);
 
-    if (llama_decode(e->ctx, llama_batch_get_one(tokens, n_tok)) != 0) {
+    /* llama_decode rejects batches larger than n_batch (llama_batch_get_one
+       puts the whole prompt in one batch), so feed the prompt in chunks.
+       Positions continue automatically from the KV cache. */
+    int n_batch = e->n_batch > 0 ? e->n_batch : 512;
+    int dec_rc = 0;
+    for (int off = 0; off < n_tok; off += n_batch) {
+        int chunk = n_tok - off;
+        if (chunk > n_batch) chunk = n_batch;
+        dec_rc = llama_decode(e->ctx, llama_batch_get_one(tokens + off, chunk));
+        if (dec_rc != 0) break;
+    }
+    if (dec_rc != 0) {
         free(tokens);
         set_err("llama_decode failed on prompt (context too small?)");
         return -1;
@@ -254,26 +268,26 @@ int engine_chat(engine *e, const chat_msg *msgs, int n_msgs,
 
 #else /* ---------------- demo stub (no llama.cpp) ---------------- */
 
-struct engine {
+struct cpu_engine {
     char name[160];
 };
 
 static char g_err[256] = "";
 
-engine *engine_load(const engine_config *cfg)
+cpu_engine *cpu_engine_load(const engine_config *cfg)
 {
-    engine *e = (engine *)calloc(1, sizeof(engine));
+    cpu_engine *e = (cpu_engine *)calloc(1, sizeof(cpu_engine));
     if (!e) return NULL;
     util_basename(cfg && cfg->model_path ? cfg->model_path : "demo.gguf", e->name, sizeof(e->name));
     return e;
 }
 
-void engine_free(engine *e) { free(e); }
-const char *engine_backend(void) { return "demo-stub (llama.cpp not compiled in)"; }
-const char *engine_model_name(const engine *e) { return e ? e->name : ""; }
-const char *engine_last_error(void) { return g_err; }
+void cpu_engine_free(cpu_engine *e) { free(e); }
+const char *cpu_engine_backend(void) { return "demo-stub (llama.cpp not compiled in)"; }
+const char *cpu_engine_model_name(const cpu_engine *e) { return e ? e->name : ""; }
+const char *cpu_engine_last_error(void) { return g_err; }
 
-int engine_chat(engine *e, const chat_msg *msgs, int n_msgs,
+int cpu_engine_chat(cpu_engine *e, const chat_msg *msgs, int n_msgs,
                 const engine_params *p, engine_token_cb cb, void *ud,
                 int *out_prompt_tokens, int *out_completion_tokens)
 {
