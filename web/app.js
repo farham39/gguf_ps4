@@ -195,6 +195,9 @@ async function refreshModels() {
 }
 
 async function pollHealth() {
+  /* While a reply is streaming, avoid piling up extra /health requests that
+     would each wait for the single inference slot on the console. */
+  if (state.streaming) return;
   try {
     const res = await api('/health');
     const h = await res.json();
