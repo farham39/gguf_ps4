@@ -39,6 +39,7 @@ typedef struct {
     int         port;
     int         threads;
     int         ctx;
+    char        engine[16];   /* auto / cpu / gpu */
     char        model[256];
     char        models_dir[512];
 } app_config;
@@ -53,6 +54,7 @@ static void config_defaults(app_config *c)
     c->threads = 4;
 #endif
     c->ctx = 2048;
+    snprintf(c->engine, sizeof(c->engine), "auto");
 #ifdef __ORBIS__
     snprintf(c->models_dir, sizeof(c->models_dir), "/data/models");
 #else
@@ -82,6 +84,7 @@ static void config_parse_file(app_config *c, const char *path)
             if (!strcmp(key, "port"))        c->port = atoi(val);
             else if (!strcmp(key, "threads")) c->threads = atoi(val);
             else if (!strcmp(key, "ctx"))     c->ctx = atoi(val);
+            else if (!strcmp(key, "engine"))  snprintf(c->engine, sizeof(c->engine), "%s", val);
             else if (!strcmp(key, "model"))   snprintf(c->model, sizeof(c->model), "%s", val);
             else if (!strcmp(key, "models_dir")) snprintf(c->models_dir, sizeof(c->models_dir), "%s", val);
         }
@@ -96,11 +99,22 @@ static void config_parse_env(app_config *c)
     if ((v = getenv("PS4LLM_PORT")) != NULL)    c->port = atoi(v);
     if ((v = getenv("PS4LLM_THREADS")) != NULL) c->threads = atoi(v);
     if ((v = getenv("PS4LLM_CTX")) != NULL)     c->ctx = atoi(v);
+    if ((v = getenv("PS4LLM_ENGINE")) != NULL)  snprintf(c->engine, sizeof(c->engine), "%s", v);
     if ((v = getenv("PS4LLM_MODEL")) != NULL)   snprintf(c->model, sizeof(c->model), "%s", v);
     if ((v = getenv("PS4LLM_MODELS")) != NULL)  snprintf(c->models_dir, sizeof(c->models_dir), "%s", v);
 }
 
 /* ------------------------------------------------------------ helpers */
+
+static int parse_engine_mode(const char *s)
+{
+    if (!s || !s[0]) return ENGINE_MODE_AUTO;
+    if (!strcmp(s, "cpu")) return ENGINE_MODE_CPU;
+    if (!strcmp(s, "gpu")) return ENGINE_MODE_GPU;
+    if (!strcmp(s, "auto")) return ENGINE_MODE_AUTO;
+    fprintf(stderr, "[ps4llm] unknown engine '%s' (expected auto/cpu/gpu), using auto\n", s);
+    return ENGINE_MODE_AUTO;
+}
 
 static const char *pick_writable_dir(const char *const *candidates, int n)
 {
@@ -111,7 +125,7 @@ static const char *pick_writable_dir(const char *const *candidates, int n)
     return candidates[0];
 }
 
-static void print_banner(const app_config *c, const char *upload_dir, int n_models)
+static void print_banner(const app_config *c, const char *upload_dir, int n_models, int engine_mode)
 {
     char ip[64];
     util_local_ip(ip, sizeof(ip));
@@ -120,7 +134,8 @@ static void print_banner(const app_config *c, const char *upload_dir, int n_mode
     printf("  ==========================================================\n");
     printf("   %s  v%s\n", APP_NAME, APP_VERSION);
     printf("  ----------------------------------------------------------\n");
-    printf("   backend   : %s\n", engine_backend());
+    printf("   backend   : %s  (engine: %s)\n", engine_backend(), engine_mode_name(engine_mode));
+    printf("   gpu       : %s  [%s]\n", engine_gpu_available() ? "available" : "not available", engine_gpu_status());
     printf("   models    : %s  (%d file%s)\n", upload_dir, n_models, n_models == 1 ? "" : "s");
     printf("   threads   : %d      ctx: %d\n", c->threads, c->ctx);
     printf("   ----------------------------------------------------------\n");
@@ -161,6 +176,8 @@ int main(int argc, char **argv)
 #endif
     config_parse_env(&cfg);
 
+    int engine_mode = parse_engine_mode(cfg.engine);
+
     /* model search path: the writable dir first, then read-only fallbacks */
 #ifdef __ORBIS__
     const char *writable[] = { "/data/models", "/data/ps4llm/models", "/user/data/models", "/mnt/usb0/models", "/mnt/usb1/models" };
@@ -190,6 +207,7 @@ int main(int argc, char **argv)
     ac.n_threads     = cfg.threads > 0 ? cfg.threads : 4;
     ac.n_ctx         = cfg.ctx > 0 ? cfg.ctx : 2048;
     ac.default_model = cfg.model[0] ? cfg.model : NULL;
+    ac.engine_mode   = engine_mode;
 
     if (api_init(&ac) != 0) {
         fprintf(stderr, "[ps4llm] api_init failed\n");
@@ -204,9 +222,10 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    model_entry tmp[64];
-    int n_models = models_scan(scan_dirs, n_scan, tmp, 64);
-    print_banner(&cfg, upload_dir, n_models);
+    model_entry *tmp = (model_entry *)calloc(64, sizeof(model_entry));
+    int n_models = tmp ? models_scan(scan_dirs, n_scan, tmp, 64) : 0;
+    print_banner(&cfg, upload_dir, n_models, engine_mode);
+    free(tmp);
 
     /* keep the process alive; the console app runs until the user quits */
     for (;;) SLEEP_MS(1000);
