@@ -1,0 +1,11 @@
+build/
+build-ps4/
+third_party/
+*.pkg
+*.o
+*.oelf
+*.elf
+__pycache__/
+*.pyc
+.zig-cache/
+zig-out/
